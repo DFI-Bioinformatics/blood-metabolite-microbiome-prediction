@@ -1,0 +1,2372 @@
+---
+title: "Manuscript"
+format: html
+editor: visual
+---
+
+```{r}
+
+
+library(RPostgreSQL)
+library(tidyverse)
+library(here)
+library(patchwork)
+library(missForest)
+library(tidymodels)
+library(ggpubr)
+library(progress)
+library(pROC)
+library(vegan)
+library(data.table)
+library(impute)
+library(tidymodels)
+library(progress)
+library(plotly)
+library(patchwork)
+library(yardstick)
+library(ggthemes)
+library(ComplexHeatmap)
+library(circlize)
+library(effsize)
+library(ggnewscale)
+
+library(matrixTests)
+library(matrixStats)
+library(ggrepel)
+library(finetune)
+library(missForest)
+library(tidymodels)
+library(readxl)
+library(ape)
+library(shapviz)
+library(ranger)
+library(kernelshap)
+
+library(conflicted)
+conflicts_prefer(dplyr::select)
+conflicts_prefer(dplyr::filter)
+conflicts_prefer(dplyr::first)
+conflicts_prefer(dplyr::lag)
+
+source(here("R_scripts", "getRdpPal.R"))
+
+```
+
+## Functions
+
+```{r}
+
+
+prep_X = function(mat, ids = NULL, pseudo = NULL, features = NULL) 
+{
+  if (!is.null(ids)) mat = mat[intersect(ids, rownames(mat)), , drop = F]
+  if (is.null(pseudo)) pseudo = min(mat[mat > 0], na.rm = T) / 2
+  mat = log10(mat + pseudo)
+  if (is.null(features)) features = colnames(mat)[apply(mat, 2, var, na.rm = T) > 0]
+  as.data.frame(mat[, features, drop = F]) |> rownames_to_column('sample_id')
+}
+
+
+build_Y = function(fam_mat, alpha_df, fams, scale = c("rank","raw","log"),
+                    log_cols = fams) {
+  scale = match.arg(scale)
+  
+  Y = fam_mat[, fams, drop = F] |>
+    as_tibble(rownames = 'sample_id') |>
+    left_join(alpha_df |> select(sample_id, shannon), by = 'sample_id') |>
+    column_to_rownames('sample_id') |> as.matrix()
+  stopifnot(!anyNA(Y))
+  
+  switch(scale,
+    raw  = Y,
+    rank = apply(Y, 2, \(x) rank(x, ties.method = "average") / (length(x) + 1)),
+    log  = { for (cl in intersect(log_cols, colnames(Y))) {
+               pc = min(Y[Y[, cl] > 0, cl]) / 2
+               Y[, cl] = log10(Y[, cl] + pc) }
+             Y }
+  )
+}
+
+build_combo = function(mat_q, ids) 
+{
+  u = prep_X(mat_u_plasma_norm_combined, ids, PSEUDO_U, FEATURES_U) |>
+    select(sample_id, all_of(unname(u_cols))) |> rename(!!!u_cols)
+  q = prep_X(mat_q, ids, PSEUDO_Q, FEATURES_Q)
+  inner_join(u, q, by = "sample_id")
+}
+
+
+get_importance = function(x) {
+  vip::vi(extract_fit_parsnip(x))
+}
+
+run_rf_outcomes = function(Y, df_X, spec, n_folds = 5, seed = 333) 
+{
+  ids = intersect(df_X$sample_id, rownames(Y))
+  out = list()
+  pb = progress_bar$new(total = ncol(Y), format = "[:bar] :percent (:current/:total) ETA::eta")
+  
+  for (o in colnames(Y)) 
+  {
+    pb$tick()
+    df = df_X |> filter(sample_id %in% ids) |> mutate(y = Y[sample_id, o])
+    rec = recipe(y ~ ., data = df) |>
+      update_role(sample_id, new_role = "sample_id") |>
+      step_zv(all_predictors()) |>
+      step_normalize(all_predictors())
+    out[[o]] = rf_reg_vfold(df, workflow() |> add_recipe(rec) |> add_model(spec), n_folds, seed)
+  }
+  out
+}
+
+rf_reg_vfold = function(df, workflow, n_folds = 5, seed_value = 333)
+{
+  set.seed(seed_value)
+  cv_folds = vfold_cv(df, v = n_folds)
+  
+  cv_results = fit_resamples(
+    workflow,
+    resamples = cv_folds,
+    metrics = metric_set(rmse, rsq, mae),
+    control = control_resamples(
+      save_pred = T, 
+      save_workflow = F,
+      extract = get_importance
+      )
+    )
+
+  df_pred = cv_results %>%
+    collect_predictions() %>%
+    bind_cols(
+      df %>% select(sample_id) %>% slice(cv_results %>% collect_predictions() %>% pull(.row))
+    )
+
+  df_imp = cv_results %>%
+    select(id, .extracts) %>%
+    unnest(cols = .extracts) %>%
+    unnest(cols = .extracts) %>%
+    group_by(Variable) %>%
+    mutate(
+      mean_importance = mean(Importance),
+      sd_importance = sd(Importance)
+    ) %>%
+    ungroup() |> 
+    arrange(desc(mean_importance))
+  
+  df_metrics = collect_metrics(cv_results, summarize = F) |> 
+    group_by(.metric) |> 
+    mutate(mean = mean(.estimate), sd = sd(.estimate)) |> 
+    ungroup()
+  
+  return(list(
+    'df_metrics' = df_metrics, 
+    'df_pred' = df_pred, 
+    'df_imp' = df_imp
+    ))
+}
+
+
+stability_select = function(df_X, Y_rank, outcomes, spec, n_iter = 50, frac = 0.5, top_n = 100, seed = 333) 
+{
+  set.seed(seed)
+  ids  = intersect(df_X$sample_id, rownames(Y_rank))
+  df_X = df_X |> filter(sample_id %in% ids)
+  n_sub = floor(nrow(df_X) * frac)
+
+  pb = progress_bar$new(
+    format = "[:bar] :percent (:current/:total) elapsed: :elapsed eta: :eta",
+    total = n_iter * length(outcomes), clear = FALSE, width = 70)
+
+  map_dfr(seq_len(n_iter), function(b) {
+    d0 = df_X[sample(nrow(df_X), n_sub), ]
+    map_dfr(outcomes, function(o) {
+      pb$tick()
+      d = d0 |> mutate(y = Y_rank[sample_id, o])
+      rec = recipe(y ~ ., data = d) |>
+        update_role(sample_id, new_role = "sample_id") |>
+        step_zv(all_predictors())
+      f = fit(workflow() |> add_recipe(rec) |> add_model(spec), d)
+      vip::vi(extract_fit_parsnip(f)) |>
+        slice_max(Importance, n = top_n, with_ties = FALSE) |>
+        transmute(Variable, outcome = o, iter = b)
+    })
+  })
+}
+
+```
+
+```{r}
+
+
+train_predict = function(df_tr, Y_tr, targets, spec, seed = 333) 
+{
+  set.seed(seed)
+  
+  map(targets, function(o) {
+    
+    tr = df_tr |> filter(sample_id %in% rownames(Y_tr)) |>
+      mutate(y = Y_tr[sample_id, o])
+    
+    rec = recipe(y ~ ., data = tr) |>
+      update_role(sample_id, new_role = "sample_id") |>
+      step_zv(all_predictors()) |> step_normalize(all_predictors())
+    
+    fit(workflow() |> add_recipe(rec) |> add_model(spec), tr)
+    
+  }) |> set_names(targets)
+}
+
+
+
+predict_external = function(fits, df_te, Y_te_raw, cohort) 
+{
+  imap_dfr(fits, function(f, o) {
+    
+    te  = df_te |> filter(sample_id %in% rownames(Y_te_raw))
+    
+    tibble(
+      cohort = cohort, outcome = o, sample_id = te$sample_id,
+      pred = predict(f, te)$.pred, raw = Y_te_raw[te$sample_id, o]
+      )
+    
+  })
+}
+
+sv_panel = function(o, show_y = T) 
+{
+  p = sv_importance(shap_qual_plasma_micu[[o]][, selected_compounds],
+                     kind = "beeswarm", max_display = length(selected_compounds)) +
+    scale_y_discrete(limits = rev(selected_compounds), labels = label_mapping) +
+    labs(title = o, x = "SHAP value", y = NULL) +
+    theme_bw(base_size = 12) +
+    theme(plot.title = element_text(size = 11, face = "bold"))
+  if (!show_y) p = p + theme(axis.text.y = element_blank(), axis.ticks.y = element_blank())
+  p
+}
+
+
+auc_sweep_abs = function(res, Y_raw, outcome, thrs = c(0, 0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.10)) 
+{
+  p = res$df_pred
+  raw = Y_raw[p$sample_id, outcome]
+  map_dfr(thrs, function(t) {
+    lab = factor(raw <= t, levels = c(FALSE, TRUE))   # <= so t=0 captures true zeros
+    tibble(outcome = outcome, thr_ra = t,
+           n_absent = sum(raw <= t), pct_absent = mean(raw <= t),
+           auc = if (nlevels(droplevels(lab)) < 2) NA_real_
+                 else yardstick::roc_auc_vec(lab, -p$.pred, event_level = "second"))
+  })
+}
+
+
+plot_auc_sweep = function(sweep_abs, title = "")
+{
+  p_auc = ggplot(sweep_abs, aes(thr_ra, auc, colour = outcome)) +
+    geom_hline(yintercept = c(0.5, 0.7), linetype = c("solid", "dashed"), colour = "grey60") +
+    geom_line() +
+    geom_point(aes(alpha = usable), size = 2) +
+    scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.25), guide = "none") +
+    scale_color_manual(values = colormap_outcomes) +
+    scale_x_continuous(breaks = seq(0, 1, by = 0.02), labels = scales::label_percent(accuracy = 1)) +
+    labs(x = NULL, y = "AUC", colour = NULL) +
+    ylim(0.5,1) +
+    theme_bw(base_size = 10) + 
+    theme(legend.position = "top")
+  
+  p_bal = sweep_abs |>
+    select(outcome, thr_ra, absent = pct_absent) |>
+    mutate(present = 1 - absent) |>
+    pivot_longer(c(absent, present), names_to = "class", values_to = "prop") |>
+    ggplot(aes(thr_ra, prop, fill = class)) +
+    geom_area(position = "stack") +
+    geom_hline(yintercept = c(0.2, 0.8), linetype = "dotted", colour = "grey30") +
+    facet_wrap(~ outcome, nrow = 1) +
+    scale_fill_manual(values = c(absent = "grey", present = "lightblue"), labels = c('Absent', 'Present')) +
+    scale_y_continuous(labels = scales::percent, expand = c(0, 0)) +
+    scale_x_continuous(breaks = seq(0, 1, by = 0.02), labels = scales::label_percent(accuracy = 1)) +
+    labs(x = NULL, y = "Samples Proportion", fill = NULL) +
+    theme_bw(base_size = 10) + theme(legend.position = "bottom")
+  
+  p_auc / p_bal + plot_layout(heights = c(2, 1)) + plot_annotation(title = title)
+}
+
+
+auc_sweep_abs_ext = function(preds, cohort_name, thrs = c(0, 0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.10)) 
+{
+  preds |> filter(cohort == cohort_name) |>
+    reframe(map_dfr(thrs, function(t) {
+      
+      lab = factor(raw <= t, levels = c(FALSE, TRUE))
+      
+      tibble(thr_ra = t,
+             n_absent = sum(raw <= t), pct_absent = mean(raw <= t),
+             auc = if (nlevels(droplevels(lab)) < 2) NA_real_
+                   else yardstick::roc_auc_vec(lab, -pred, event_level = "second"))
+      
+    }), .by = outcome)
+}
+
+
+eval_external = function(fits, df_te, Y_te_raw, cohort, q = 1/3) 
+{
+  imap_dfr(fits, function(f, o) {
+    te  = df_te |> filter(sample_id %in% rownames(Y_te_raw))
+    raw = Y_te_raw[te$sample_id, o]
+    p   = predict(f, te)$.pred
+    thr = quantile(raw, q, na.rm = TRUE, names = FALSE)
+    tibble(
+      cohort = cohort, outcome = o, n = nrow(te),
+      rho = cor(p, raw, method = "spearman"),
+      auc = yardstick::roc_auc_vec(factor(raw < thr, levels = c(F, T)), -p, event_level = "second"),
+      thr_raw = signif(thr, 3)
+      )
+  })
+}
+
+```
+
+```{r}
+
+reg_rf_spec = rand_forest(
+  mtry = floor(sqrt(ncol(df_X) - 1)),
+  min_n = 5,
+  trees = 500
+  ) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("regression")
+
+
+class_rf_spec = rand_forest(
+  mtry = floor(sqrt(ncol(df_X) - 1)),
+  min_n = 5,
+  trees = 500
+) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+
+seed_value = 333
+n_folds = 3
+
+```
+
+## Colormaps
+
+```{r}
+
+order_cohorts = c('MICU', 'APS', 'AML', 'Healthy')
+selected_fams = c('Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae')
+
+# A staggering amount of time was spent on optimizing the colors (a moment of silence for the unrequited efforts...)
+
+colormap_cohorts = c(
+  'MICU' = '#7876B1',
+  'APS' = '#0072B2',
+  'AML' = '#D55E00',
+  'Healthy' = '#009E73'
+)
+
+shapes_cohorts = c(
+  'MICU' = 21,
+  'AML' = 21,
+  'APS' = 21,
+  'Healthy' = 24
+  )
+
+colormap_outcomes = c(
+  'Lachnospiraceae' = "#EC9B96", 
+  'Oscillospiraceae' = "#9AAE73", 
+  'Bacteroidaceae' = "#51AB9B",
+  'Clostridiaceae' = '#9C854E',
+  'Enterococcaceae' = "#129246",
+  'Enterobacteriaceae' = "red",
+  'Shannon' = '#3D3D3D'
+)
+
+colormap_met_cat = c(
+  
+  # Bile acids
+  "Primary bile acid" = "#E69F00",
+  "Modified bile acid" = "#F5C76E",
+  "Secondary bile acid" = "#0072B2",
+  "Epimeric bile acid" = "#56B4E9",
+  "Oxo bile acid" = "#00537F",
+  "Hydroxylated bile acid" = "#7FA8C4",
+  "Other bile acid" = "#A8B8C4",
+  "Murine bile acid" = "#BDBDBD",
+  "Bile pigment" = "#8C6D31",
+
+  # Fatty acids
+  "SCFA" = "#009E73",
+  "BCFA" = "#D55E00",
+  "Other fatty acid" = "#7DCEA0",
+  "Other organic acid" = "#8DA0CB",
+
+  # Tryptophan
+  "Microbial indole" = "#762A83",
+  "Kynurenine pathway" = "#9970AB",
+  "Serotonin pathway" = "#C2A5CF",
+
+  # Aromatics
+  "Microbial aromatic" = "#CC79A7",
+  "Microbial phenolic" = "#E7A3C4",
+
+  # Substrates / cofactors / other
+  "Amino acid" = "#F0E442",
+  "Biogenic amine" = "#E7298A",
+  "Nucleoside-related" = "#A6761D",
+  "Vitamin" = "#B3DE69",
+  
+  "Other" = "#999999"
+)
+
+
+colormap_met_cat_supp = c(
+  # Tryptophan & Amine Pathways
+  "Amino acid" = "#884EA0",
+  "Biogenic amine" = "#D98880", 
+  "Kynurenine pathway" = "#CD6155", 
+  "Serotonin pathway" = "#AF7AC5", 
+
+  # Bile Acids 
+  "Primary bile acid" = "#1F618D", 
+  "Secondary bile acid" = "#2980B9", 
+  "Modified bile acid" = "#5DADE2", 
+  "Oxo bile acid" = "#A9CCE3", 
+  "Other bile acid" = "#AEB6BF", 
+
+  # Microbial & Aromatics
+  "Microbial indole" = "#117A65", 
+  "Microbial aromatic" = "#16A085", 
+
+  # Fatty, Organic Acids
+  "Fatty acid" = "#F39C12", 
+  "Organic acid" = "#F1C40F", 
+  "Vitamin" = "#E67E22", 
+  "Nucleoside-related" = "#2C3E50"  
+)
+
+```
+
+# Data Prep
+
+## Load Data
+
+```{r}
+
+load(here('data', 'collated', 'collated_data_20261214.RData'))
+
+output_dir = here('output')
+
+if (!dir.exists(output_dir)) {
+  dir.create(output_dir, recursive = F)
+}
+
+
+df_meta_micu = df_meta_micu |> 
+  select(sample_id, seq_id, readcount_dehosted = readcount_final, age, sex, bmi, sepsis, sepsis_type, 
+         sofa_score, stool_day, blood_day, shannon, shannon_genus)
+
+
+df_meta_aps = df_meta_aps |> 
+  select(sample_id, sequencing_sample_id, sequencing_run, sequencing_total_reads, record_id, study_day,
+         enrolling_center_name, age, sex, race, shannon_genus)
+
+df_meta_aml = df_meta_aml |> 
+  select(sample_id, seq_id, study_id, metabolomics_id_fecal, metabolomics_id_plasma, 
+         readcount_dehosted = readcount_final, timeline_collected, age, sex, race, shannon, shannon_genus) 
+
+```
+
+# RF Models
+
+## Prep Data
+
+```{r}
+
+Y_micu_rank = build_Y(mat_mpf_micu, df_meta_micu |> select(sample_id, shannon = shannon_genus), selected_fams, "rank")
+Y_micu_raw = build_Y(mat_mpf_micu, df_meta_micu |> select(sample_id, shannon = shannon_genus), selected_fams, "raw")
+
+Y_aps_rank = build_Y(mat_16s_f_aps, df_meta_aps |> select(sample_id, shannon = shannon_genus), selected_fams, "rank")
+Y_aps_raw = build_Y(mat_16s_f_aps, df_meta_aps |> select(sample_id, shannon = shannon_genus), selected_fams, "raw")
+
+Y_aml_rank = build_Y(mat_mpf_aml, df_meta_aml |> select(sample_id, shannon = shannon_genus), selected_fams, "rank")
+Y_aml_raw = build_Y(mat_mpf_aml, df_meta_aml |> select(sample_id, shannon = shannon_genus), selected_fams, "raw")
+
+```
+
+```{r}
+
+
+mat_u_plasma_norm_combined = rbind(mat_u_plasma_micu, mat_u_plasma_aps, mat_u_plasma_aml)
+
+# MICU Fecal Targeted
+PSEUDO = min(mat_qual_fecal_micu[mat_qual_fecal_micu > 0], na.rm = TRUE) / 2
+FEATURES = colnames(mat_qual_fecal_micu)[apply(log10(mat_qual_fecal_micu + PSEUDO), 2, var, na.rm = TRUE) > 0]
+
+df_X_qual_fecal_micu = prep_X(mat_qual_fecal_micu, df_meta_micu$sample_id, PSEUDO, FEATURES)
+
+
+# MICU Plasma Untargeted
+PSEUDO = min(mat_u_plasma_norm_combined[mat_u_plasma_norm_combined > 0], na.rm = TRUE) / 2
+FEATURES = colnames(mat_u_plasma_norm_combined)[apply(log10(mat_u_plasma_norm_combined + PSEUDO), 2, var, na.rm = TRUE) > 0]
+
+df_X_u_plasma_micu = prep_X(mat_u_plasma_norm_combined, df_meta_micu$sample_id, PSEUDO, FEATURES)
+
+
+
+#  Plasma Targeted
+
+# Untargeted: from MICU
+PSEUDO_U = min(mat_u_plasma_micu[mat_u_plasma_micu > 0], na.rm = TRUE) / 2
+FEATURES_U = colnames(mat_u_plasma_micu)[apply(log10(mat_u_plasma_micu + PSEUDO_U), 2, var, na.rm = TRUE) > 0]
+
+# Targeted: derived from MICU, applied to all cohorts (for true validation and to prevent any leakage)
+common_q = Reduce(intersect, list(
+  colnames(mat_qual_plasma_micu), colnames(mat_qual_plasma_aps), colnames(mat_qual_plasma_aml)))
+
+q_disc = mat_qual_plasma_micu[intersect(df_meta_micu$sample_id, rownames(mat_qual_plasma_micu)), common_q]
+PSEUDO_Q = min(q_disc[q_disc > 0], na.rm = TRUE) / 2
+FEATURES_Q = common_q[apply(log10(q_disc + PSEUDO_Q), 2, var, na.rm = TRUE) > 0]
+
+
+u_cols = c(`p-cresol sulfate` = 'C17')
+
+df_X_qual_plasma_micu = build_combo(mat_qual_plasma_micu, df_meta_micu$sample_id)
+df_X_qual_plasma_aps = build_combo(mat_qual_plasma_aps,  df_meta_aps$sample_id)
+df_X_qual_plasma_aml = build_combo(mat_qual_plasma_aml,  df_meta_aml$sample_id)
+
+
+```
+
+## MICU Fecal (Targeted)
+
+```{r}
+
+df_X = df_X_qual_fecal_micu
+Y = Y_micu_rank
+
+reg_rf_spec = rand_forest(
+  mtry = floor(sqrt(ncol(df_X) - 1)),
+  min_n = 5,
+  trees = 500
+  ) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("regression")
+
+res_qual_fecal_micu = run_rf_outcomes(Y, df_X, reg_rf_spec, n_folds = 3, seed = 333)
+
+```
+
+## MICU Plasma (Untargeted)
+
+```{r}
+
+reg_rf_spec = rand_forest(
+  mtry = floor(sqrt(ncol(df_X_u_plasma_micu) - 1)),
+  min_n = 5,
+  trees = 500
+  ) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("regression")
+
+res_u_plasma_micu = run_rf_outcomes(Y_micu_rank, df_X_u_plasma_micu, reg_rf_spec, n_folds = 3, seed = 333)
+
+# might take a few min
+
+```
+
+```{r}
+
+
+reg_rf_spec = rand_forest(trees = 500) |>
+  set_engine("ranger", importance = "impurity", num.threads = parallel::detectCores() - 1) |>
+  set_mode("regression")
+
+
+res_u_plasma_micu_stab = stability_select(df_X_u_plasma_micu, Y_micu_rank, c("shannon", selected_fams), reg_rf_spec,
+                         n_iter = 100, frac = 0.5, top_n = 50, seed = 333)
+
+# might take a few min (definitely more than the previous chunk; good thing there is a progress bar!)
+
+```
+
+## MICU Plasma (Targeted)
+
+```{r}
+
+df_X = df_X_qual_plasma_micu
+Y = Y_micu_rank
+
+reg_rf_spec = rand_forest(
+  mtry = floor(sqrt(ncol(df_X) - 1)),
+  min_n = 5,
+  trees = 500
+  ) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("regression")
+
+res_qual_plasma_micu = run_rf_outcomes(Y, df_X, reg_rf_spec, n_folds = 3, seed = 333)
+
+# so fast!
+```
+
+## MICU Plasma 5 Metabolites
+
+```{r}
+
+
+selected_compounds = c(
+  'p-cresol sulfate',
+  'indole-3-propionate',
+  'glycocholic acid',
+  'deoxycholic acid',
+  'isochenodeoxycholic acid'
+)
+
+df_X = df_X_qual_plasma_micu[, c('sample_id', selected_compounds)]
+Y = Y_micu_rank
+
+reg_rf_spec = rand_forest(
+  mtry = floor(sqrt(ncol(df_X) - 1)),
+  min_n = 5,
+  trees = 500
+  ) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("regression")
+
+res_lean_qual_plasma_micu = run_rf_outcomes(Y, df_X, reg_rf_spec, n_folds = 3, seed = 333)
+
+
+```
+
+## APS & AML Validation
+
+```{r}
+
+targets = c("shannon", selected_fams)
+fits = train_predict(df_X_qual_plasma_micu[, c('sample_id', selected_compounds)], Y_micu_rank, targets, reg_rf_spec)
+
+preds_ext = bind_rows(
+  predict_external(fits, df_X_qual_plasma_micu[, c('sample_id', selected_compounds)], Y_micu_raw, "MICU (train)"),
+  predict_external(fits, df_X_qual_plasma_aps[, c('sample_id', selected_compounds)],  Y_aps_raw,  "APS"),
+  predict_external(fits, df_X_qual_plasma_aml[, c('sample_id', selected_compounds)],  Y_aml_raw,  "AML")
+  ) |> 
+  filter(outcome %in% c("shannon", 'Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae')) |> 
+  mutate(
+    cohort  = fct_relevel(cohort, "MICU (train)", "APS", "AML"),
+    outcome = fct_relevel(outcome, "shannon", 'Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae')
+    )
+
+```
+
+# Figure 1
+
+## a) Taxplot
+
+```{r}
+
+df_meta_combined = rbind(
+  df_meta_micu |> select(sample_id, seq_id, shannon) |> mutate(type = 'MICU'),
+  df_meta_hd |> select(sample_id, seq_id, shannon) |> mutate(type = 'Healthy')
+  ) |>               
+  mutate(shannon = as.numeric(shannon)) |> 
+  mutate(type = factor(type, levels = c('MICU', 'Healthy')))
+
+df_mp_combined = rbind(
+  df_mp_micu |> 
+    left_join(df_meta_micu |> select(seq_id, sample_id)) |> 
+    select(-sample_id) |> 
+    relocate(seq_id, .before = kingdom), 
+  df_mp_hd |> select(-sample_id)
+  ) |> 
+  rename(Kingdom = kingdom, Phylum = phylum, Class = class, Order = order, Family = family, Genus = genus) |> 
+  mutate(genLab = Genus, Genus = paste0(Phylum,"-",Order,"-", Family, "-",Genus)) 
+
+taxpalm = getRdpPal(df_mp_combined)
+
+lvls = df_meta_combined |> 
+  group_by(type, sample_id) |> 
+  arrange(shannon) |> 
+  ungroup() |> 
+  mutate(sample_id_reordered = factor(paste(sample_id, type, sep = "__"), levels = paste(sample_id, type, sep = "__"))) |>
+  select(sample_id, sample_id_reordered)
+
+p1 = df_mp_combined %>%
+  arrange(Kingdom, Phylum, Class, Order, Family, Genus, genLab) %>%
+  group_by(seq_id) %>%
+  arrange(Genus) %>%
+  ungroup() %>%
+  left_join(df_meta_combined %>% select(seq_id, sample_id, type, shannon)) %>% 
+  left_join(lvls, by = 'sample_id') |> 
+  ggplot(aes(x = sample_id_reordered, y = ra)) +
+  geom_bar(aes(fill = Genus), stat = "identity") +
+  scale_fill_manual(values = taxpalm) +
+  labs(y = "Relative Abundance", x = "") +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(),
+    legend.position = "none",
+    plot.margin = unit(c(0,0,0,0), 'cm')
+    ) +
+  facet_grid(.~type, scales = 'free_x', space = 'free_x') +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),,
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  scale_y_continuous(limits=c(0, 1.02), expand = c(0, 0))
+
+p2 = df_meta_combined |> 
+  left_join(lvls, by = 'sample_id') |> 
+  ggplot(aes(x = sample_id_reordered, y = shannon, fill = type)) +
+  geom_col(fill = '#3D3D3D') +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    strip.text.x.top = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none',
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    ) +
+  #scale_fill_manual(values = colormap_cohorts) +
+  facet_grid(.~type, scales = 'free_x', space = 'free_x') +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  labs(x = "", y = "Shannon Div")
+
+```
+
+```{r}
+
+df_p_taxa = df_mp_combined |> 
+  group_by(seq_id, Family) |> 
+  summarize(ra = sum(ra), .groups = 'drop') |> 
+  pivot_wider(id_cols = seq_id, names_from = Family, values_from = ra, values_fill = 0) |> 
+  pivot_longer(!seq_id, names_to = 'taxa', values_to = 'ra')
+
+p3 = df_p_taxa |> 
+  left_join(df_meta_combined, by = 'seq_id') |> 
+  left_join(lvls, by = 'sample_id') |> 
+  filter(taxa %in% selected_fams) |> 
+  mutate(
+    taxa = factor(taxa, levels = rev(selected_fams)),
+    log_ra = if_else(ra > 0, log10(ra), NA_real_),
+    intensity = scales::rescale(log_ra, to = c(0, 1), from = c(-6, 0)),
+    fill_col = if_else(
+      ra == 0,
+      "white",
+      mapply(
+        function(t, i)
+          colorRampPalette(c("white", colormap_outcomes[[as.character(t)]]))(101)[
+            round(i * 100) + 1
+          ],
+        taxa, intensity
+      )
+    )
+  ) |> 
+  ggplot(aes(x = sample_id_reordered, y = taxa, fill = fill_col)) +
+  geom_tile() +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    strip.text.x.top = element_blank(),
+    strip.text.y.right = element_text(angle = 0),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none',
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    ) +
+  facet_grid(.~type, scales = 'free_x', space = 'free_x') +
+  scale_fill_identity() +
+  labs(x = NULL, y = NULL)
+
+```
+
+```{r}
+
+legend_df = expand.grid(
+  taxa  = factor(selected_fams, levels = rev(selected_fams)),
+  intensity = seq(0, 1, length.out = 100)
+) |>
+  as_tibble() |>
+  mutate(
+    log_ra   = intensity * 6 - 6,
+    fill_col = mapply(
+      function(t, i)
+        colorRampPalette(c("white", colormap_outcomes[[as.character(t)]]))(101)[
+          round(i * 100) + 1
+        ],
+      taxa, intensity
+    )
+  )
+
+p_legend = ggplot(legend_df, aes(x = taxa, y = log_ra, fill = fill_col)) +
+  geom_tile() +
+  scale_fill_identity() +
+  scale_y_continuous(
+    breaks = -6:0,
+    labels = expression(10^-6, 10^-5, 10^-4, 10^-3, 10^-2, 10^-1, 10^0),
+    name = "Relative Abundance",
+    expand = c(0, 0)
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid  = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  labs(x = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig1a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 6, width = 10)
+(p1 / p2 / p3) + plot_layout(heights = c(9,3,3,2))
+dev.off()
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig1a_legend_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 2)
+p_legend 
+dev.off()
+
+```
+
+## b) Boxplots
+
+```{r}
+
+df_p = rbind(
+  as.data.frame(mat_mpf_micu) |> 
+    rownames_to_column('sample_id') |> 
+    pivot_longer(!sample_id, names_to = 'var', values_to = 'value') |> 
+    mutate(cohort = 'MICU'),
+  as.data.frame(mat_mpf_hd) |> 
+    rownames_to_column('sample_id') |> 
+    pivot_longer(!sample_id, names_to = 'var', values_to = 'value') |> 
+    mutate(cohort = 'Healthy')
+) |> 
+  filter(var %in% selected_fams) |> 
+  mutate(value = log10(value + min(value[value>0])*0.1)) |> 
+  mutate(var = factor(var, levels = selected_fams)) |> 
+  mutate(cohort = factor(cohort, levels = order_cohorts))
+
+
+p_1b = df_p |> 
+  ggplot(aes(x = cohort, y = value, color = cohort)) +
+  geom_boxplot(outlier.shape = NA, fill = "transparent") + 
+  geom_jitter(width = 0.15, height = 0, alpha = 0.4, size = 1, show.legend = F) +
+  facet_wrap(~var, nrow = 1) +
+  scale_x_discrete(guide = guide_axis(angle = 0)) +
+  scale_color_manual(values = colormap_cohorts) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  theme_minimal(base_size = 15) +
+  stat_compare_means(
+    comparisons = list(c("MICU", "Healthy")),
+    method = "wilcox.test",
+    bracket.size = 0.6,
+    tip.length = 0,
+    vjust = -0.1,
+    size = 3
+    ) +
+  theme(
+    panel.border = element_blank(),
+    strip.background = element_blank(),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none'
+    ) +
+  labs(x = NULL, y = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig1b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 3.5, width = 8)
+p_1b
+dev.off()
+
+```
+
+## c) Beta Diversity
+
+```{r}
+
+df_mp_combined = rbind(df_mp_micu, df_mp_hd) 
+
+mat_df = df_mp_combined %>%
+  left_join(df_meta_combined) |> 
+  mutate(feature = if_else(!is.na(species) & species != "", species, genus)) %>%  
+  select(sample_id, type, feature, ra) %>%
+  group_by(sample_id, type, feature) %>%                      
+  summarise(ra = sum(ra, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = feature, values_from = ra, values_fill = 0)
+
+meta = mat_df %>% select(sample_id, type)
+mat  = mat_df %>% select(-sample_id, -type) %>% as.matrix()
+rownames(mat) = meta$sample_id
+
+bc = vegdist(mat, method = "bray")
+perm = adonis2(bc ~ type, data = meta, permutations = 999)
+disp = betadisper(bc, group = meta$type)
+
+pcoa_res = pcoa(as.dist(bc))
+pcoa_scores = as.data.frame(pcoa_res$vectors[, 1:2])
+colnames(pcoa_scores) = c("PC1", "PC2")
+pcoa_scores$sample_id = rownames(pcoa_scores)
+pcoa_plot_df = left_join(pcoa_scores, meta, by = "sample_id")
+
+eig = pcoa_res$values$Relative_eig[1:2] * 100
+xlab_pcoa = sprintf("PC1 (%.1f%%)", eig[1])
+ylab_pcoa = sprintf("PC2 (%.1f%%)", eig[2])
+
+set.seed(333)
+nmds_res = metaMDS(mat, distance = "bray", k = 2, trymax = 50, autotransform = FALSE)
+nmds_scores = as.data.frame(scores(nmds_res, display = "sites"))
+colnames(nmds_scores) = c("NMDS1", "NMDS2")
+nmds_scores$sample_id = rownames(nmds_scores)
+nmds_plot_df = left_join(nmds_scores, meta, by = "sample_id")
+nmds_stress = nmds_res$stress
+
+
+p_1c_1 = pcoa_plot_df %>% 
+  left_join(
+    rbind(df_meta_micu |> select(sample_id, shannon_genus), df_meta_hd |> select(sample_id, shannon_genus)),
+    by = 'sample_id'
+    )|> 
+  mutate(shannon_genus = as.numeric(shannon_genus)) |> 
+  ggplot(aes(x = PC1, y = PC2, fill = shannon_genus, shape = type)) +
+  geom_point(size = 3, alpha = 0.7) +
+  theme_classic(base_size = 15) +
+  scale_shape_manual(values = shapes_cohorts) +
+  scale_fill_viridis_c() +
+  labs(title = 'PCoA (Bray Curtis)', fill = "Shannon Diversity", shape = "Cohort") +
+  theme(panel.grid.minor = element_blank())
+
+p_1c_2 = nmds_plot_df %>% 
+  left_join(
+    rbind(df_meta_micu |> select(sample_id, shannon_genus), df_meta_hd |> select(sample_id, shannon_genus)),
+    by = 'sample_id'
+    )|> 
+  mutate(shannon_genus = as.numeric(shannon_genus)) |> 
+  ggplot(aes(x = NMDS1, y = NMDS2, fill = shannon_genus, shape = type)) +
+  geom_point(size = 3, alpha = 0.7) +
+  theme_classic(base_size = 15) +
+  scale_shape_manual(values = shapes_cohorts) +
+  scale_fill_viridis_c() +
+  labs(title = paste0("NMDS (Bray-Curtis) — stress=", round(nmds_stress, 2)), fill = "Shannon Diversity", shape = "Cohort") +
+  theme(panel.grid.minor = element_blank())
+
+```
+
+```{r}
+
+print(perm)
+anova(disp)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig1c_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+p_1c_1
+dev.off()
+
+```
+
+# Figure 3
+
+## a) Top Features Cor Heatmap
+
+```{r}
+
+selected_features = imap_dfr(res_qual_plasma_micu, \(r, o) r$df_imp |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(outcome = str_to_title(outcome),
+         outcome = fct_relevel(outcome, c('Shannon', selected_fams))) |>
+  summarise(imp_mean = mean(Importance), .by = c(outcome, Variable)) |>
+  mutate(imp_scaled = imp_mean / max(imp_mean), .by = outcome) |>
+  group_by(outcome) |> 
+  slice_max(imp_scaled, n = 15, with_ties = F) |> 
+  distinct(Variable) |> 
+  pull(Variable)
+
+M = df_X_qual_plasma_micu |> select(all_of(selected_features)) |> as.matrix()
+cm = cor(M, method = "spearman", use = "pairwise.complete.obs")
+hc = hclust(as.dist(1 - cm), method = "ward.D2")
+
+lab_df = df_meta_qual |> filter(compound %in% selected_features)
+short = setNames(lab_df$short_name, lab_df$compound)[colnames(cm)]
+cls = setNames(lab_df$category, lab_df$compound)[colnames(cm)]
+
+
+p_3a = Heatmap(
+  cm, name = "Spearman rho",
+  col = colorRamp2(c(-1, 0, 1), c("#2166ac", "white", "#b2182b")),
+  cluster_rows = hc, cluster_columns = hc,
+  row_dend_reorder = F, column_dend_reorder = F,
+  show_column_dend = TRUE, show_row_dend = FALSE,
+        row_labels = short, column_labels = short,
+        row_names_side = "left", row_names_gp = gpar(fontsize = 8),
+        column_names_rot = 60, column_names_gp = gpar(fontsize = 8),
+        top_annotation = HeatmapAnnotation(
+          Class = cls,
+          col = list(Class = colormap_met_cat),
+          annotation_name_gp = gpar(fontsize = 8),
+          annotation_name_side = "left"),
+        cell_fun = function(j, i, x, y, w, h, f)
+          if (i != j && abs(cm[i, j]) > 0.6)
+            grid.text(sprintf("%.2f", cm[i, j]), x, y, gp = gpar(fontsize = 6)),
+        border = TRUE)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig3a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 5, width = 8 )
+p_3a
+dev.off()
+
+```
+
+## b) SHAP Importance
+
+```{r}
+
+shap_qual_plasma_micu = list()
+for(o in c('shannon', selected_fams))
+{
+  print(o)
+  df = df_X_qual_plasma_micu |> mutate(y = Y_micu_rank[sample_id, o])
+  X = df |> select(-sample_id, -y, -any_of("patient_id")) |> as.data.frame()
+  X = as.data.frame(scale(X))
+  
+  fit = ranger(y = df$y, x = X, num.trees = 500, mtry = floor(sqrt(ncol(X))), min.node.size = 5)
+  
+  shap_qual_plasma_micu[[o]] = shapviz(kernelshap(fit, X = X, bg_X = X, pred_fun = \(m, d) predict(m, d)$predictions))
+}
+
+label_mapping = deframe(df_meta_qual[, c("compound", "short_name")])
+
+
+outs = c("shannon", "Lachnospiraceae", "Oscillospiraceae", "Bacteroidaceae")
+
+sv_panel = function(o, show_y = TRUE) {
+  p = sv_importance(shap_qual_plasma_micu[[o]][, selected_compounds],
+                     kind = "beeswarm", max_display = length(selected_compounds)) +
+    scale_y_discrete(limits = rev(selected_compounds), labels = label_mapping) +
+    labs(title = o, x = "SHAP value", y = NULL) +
+    theme_bw(base_size = 12) +
+    theme(plot.title = element_text(size = 11, face = "bold"))
+  if (!show_y) p = p + theme(axis.text.y = element_blank(),
+                              axis.ticks.y = element_blank())
+  p
+}
+
+p_3b = wrap_plots(
+  sv_panel("shannon"), sv_panel("Lachnospiraceae", F), sv_panel("Oscillospiraceae"), sv_panel("Bacteroidaceae", F),
+  ncol = 2, guides = "collect"
+  ) & theme(legend.position = "right")
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig3b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 5, width = 8 )
+p_3b
+dev.off()
+
+```
+
+## c) 5-metabolite Panel
+
+```{r}
+
+df_perf_qual_plasma_micu = imap_dfr(res_qual_plasma_micu, \(r, o) r$df_pred |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(
+    outcome = str_to_title(outcome),
+    outcome = fct_relevel(outcome, c('Shannon', selected_fams))
+    )
+
+
+df_perf_lean_qual_plasma_micu = imap_dfr(res_lean_qual_plasma_micu, \(r, o) r$df_pred |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(
+    outcome = str_to_title(outcome),
+    outcome = fct_relevel(outcome, c('Shannon', selected_fams))
+    )
+
+p_3c = rbind(
+  df_perf_qual_plasma_micu |> 
+    group_by(outcome, id) |> 
+    summarise(rho = cor(.pred, y, method = "spearman"), .groups = 'drop') |> 
+    mutate(type = '83 Metabolites'),
+  df_perf_lean_qual_plasma_micu |> 
+    group_by(outcome, id) |> 
+    summarise(rho = cor(.pred, y, method = "spearman"), .groups = 'drop') |> 
+    mutate(type = '5 Metabolites')
+) |> 
+  ggplot(aes(x = outcome, y = rho, color = type)) +
+  geom_point(size = 3, alpha = 0.6, position = position_dodge(width = 0.3)) +
+  theme_bw(base_size = 12) +
+  scale_x_discrete(guide = guide_axis(angle = 60)) +
+  ylim(0,1) +
+  scale_color_viridis_d() +
+  labs(x = NULL, y = 'OOF Prediction Spearman rho', color = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig3c_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+p_3c
+dev.off()
+
+```
+
+## d) AUC Threshold Sweep
+
+```{r}
+
+sweep_lean_qual_plasma_micu = map_dfr(names(res_lean_qual_plasma_micu), \(o) auc_sweep_abs(res_lean_qual_plasma_micu[[o]], Y_micu_raw, o)) |> 
+  mutate(usable = pct_absent >= 0.25 & pct_absent <= 0.75) |> 
+  filter(!(outcome %in% c('shannon', 'Clostridiaceae', 'Enterococcaceae', 'Enterobacteriaceae'))) 
+
+p_3d = plot_auc_sweep(sweep_lean_qual_plasma_micu, title = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig3d_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+p_3d
+dev.off()
+
+```
+
+## e) ROC Curves
+
+```{r}
+
+thr_map = c(
+  shannon = 3.0,
+  Lachnospiraceae = 0.02,
+  Oscillospiraceae = 0.02,
+  Bacteroidaceae = 0.02
+  )
+
+d_roc_micu = imap_dfr(res_lean_qual_plasma_micu, \(r, o)
+    r$df_pred |> transmute(outcome = o, sample_id, pred = .pred,
+                           raw = Y_micu_raw[sample_id, o])) |>
+  filter(outcome %in% c("Lachnospiraceae", "Oscillospiraceae", "Bacteroidaceae")) |> 
+  mutate(outcome = fct_relevel(outcome, "Lachnospiraceae",
+                               "Oscillospiraceae", "Bacteroidaceae"),
+         thr = thr_map[as.character(outcome)],
+         pos = factor(raw < thr, levels = c(FALSE, TRUE)),
+         score = -pred)
+
+lab = d_roc_micu |> 
+  summarise(auc = yardstick::roc_auc_vec(pos, score, event_level = "second"), thr = first(thr), .by = outcome) |> 
+  mutate(x = 0.55, y = seq(0.12, by = 0.08, length.out = n()))
+
+p_3e = d_roc_micu |>
+  group_by(outcome) |>
+  yardstick::roc_curve(pos, score, event_level = "second") |>
+  ggplot(aes(1 - specificity, sensitivity, colour = outcome)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_path(linewidth = 0.8) +
+  geom_text(
+    data = lab,
+    aes(x, y, label = sprintf("AUC = %.2f", auc), colour = outcome),
+    size = 3,
+    inherit.aes = FALSE
+  ) +
+  scale_colour_manual(values = colormap_outcomes, guide = "none") +
+  xlim(0,1) + ylim(0,1) +
+  labs(x = "1 - Specificity", y = "Sensitivity") +
+  theme_bw()
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig4b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 7)
+p_4b
+dev.off()
+
+```
+
+# Figure 4 (APS Validation)
+
+## a) Taxplot
+
+```{r}
+
+df_meta_combined = df_meta_aps |> 
+  mutate(type = enrolling_center_name) |> 
+  select(sample_id, shannon = shannon_genus, type) |> 
+  mutate(shannon = as.numeric(shannon))
+
+
+df_mp_combined = data.frame(mat_16s_g_aps, check.names = F) |> 
+  rownames_to_column('sample_id') |> 
+  pivot_longer(!sample_id, names_to = 'Genus', values_to = 'ra') |> 
+  left_join(
+    df_16s_aps |> 
+      distinct(Kingdom, Phylum, Class, Order, Family, Genus), 
+    by = 'Genus'
+  ) |> 
+  mutate(genLab = Genus, Genus = paste0(Phylum,"-",Order,"-", Family, "-",Genus))
+
+
+taxpalm = getRdpPal(df_mp_combined)
+
+lvls = df_meta_combined |> 
+  group_by(type, sample_id) |> 
+  arrange(shannon) |> 
+  pull(sample_id)
+
+p1 = df_mp_combined %>%
+  arrange(Kingdom, Phylum, Class, Order, Family, Genus, genLab) %>%
+  group_by(sample_id) %>%
+  arrange(Genus) %>%
+  ungroup() %>%
+  left_join(df_meta_combined %>% select(sample_id, type, shannon)) %>% 
+  mutate(sample_id = factor(sample_id, levels = lvls)) |> 
+  ggplot(aes(x = sample_id, y = ra)) +
+  geom_bar(aes(fill = Genus), stat = "identity") +
+  scale_fill_manual(values = taxpalm) +
+  labs(y = "Relative Abundance", x = "") +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(),
+    legend.position = "none",
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    strip.text = element_text(size = 7)
+    ) +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),,
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  scale_y_continuous(limits=c(0, 1.02), expand = c(0, 0))
+
+p2 = df_meta_combined |> 
+  mutate(sample_id = factor(sample_id, levels = lvls)) |> 
+  ggplot(aes(x = sample_id, y = shannon, fill = type)) +
+  geom_col(fill = '#3D3D3D') +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    strip.text.x.top = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none',
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    ) +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  labs(x = "", y = "Shannon Div")
+
+```
+
+```{r}
+
+df_p_taxa = df_mp_combined |> 
+  group_by(sample_id, Family) |> 
+  summarize(ra = sum(ra), .groups = 'drop') |> 
+  pivot_wider(id_cols = sample_id, names_from = Family, values_from = ra, values_fill = 0) |> 
+  pivot_longer(!sample_id, names_to = 'taxa', values_to = 'ra')
+
+p3 = df_p_taxa |> 
+  left_join(df_meta_combined, by = 'sample_id') |> 
+  mutate(sample_id = factor(sample_id, levels = lvls)) |> 
+  filter(taxa %in% selected_fams) |> 
+  mutate(
+    taxa = factor(taxa, levels = rev(selected_fams)),
+    log_ra = if_else(ra > 0, log10(ra), NA_real_),
+    intensity = scales::rescale(log_ra, to = c(0, 1), from = c(-6, 0)),
+    fill_col = if_else(
+      ra == 0,
+      "white",
+      mapply(
+        function(t, i)
+          colorRampPalette(c("white", colormap_outcomes[[as.character(t)]]))(101)[
+            round(i * 100) + 1
+          ],
+        taxa, intensity
+      )
+    )
+  ) |> 
+  ggplot(aes(x = sample_id, y = taxa, fill = fill_col)) +
+  geom_tile() +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    strip.text.x.top = element_blank(),
+    strip.text.y.right = element_text(angle = 0),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none',
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    ) +
+  scale_fill_identity() +
+  labs(x = NULL, y = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig4a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 6, width = 10)
+(p1 / p2 / p3) + plot_layout(heights = c(9,3,3,2))
+dev.off()
+
+```
+
+## b) ROC Curves
+
+```{r}
+
+d_aps = preds_ext |> filter(cohort == "APS") |>
+  filter(outcome != 'shannon') |> 
+  mutate(
+    outcome = fct_relevel(outcome, 'shannon', 'Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae'),
+    obs_rank = rank(raw) / (n() + 1), 
+    .by = outcome
+    )
+
+thr_map = c(
+  shannon = 3.0,
+  Lachnospiraceae = 0.02,
+  Oscillospiraceae = 0.02,
+  Bacteroidaceae = 0.02
+  )
+
+d_roc = d_aps |>
+  mutate(
+    thr = thr_map[as.character(outcome)],
+    pos = factor(raw < thr, levels = c(F, T)),
+    score = -pred
+    )
+
+lab_d = d_roc |> summarise(auc = yardstick::roc_auc_vec(pos, score, event_level = "second"), .by = outcome)
+
+p_4b = d_roc |> 
+  group_by(outcome) |>
+  yardstick::roc_curve(pos, score, event_level = "second") |>
+  ggplot(aes(1 - specificity, sensitivity, colour = outcome)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_path(linewidth = 0.8) +
+  geom_text(data = lab_d, aes(0.55, 0.12, color = outcome, label = sprintf("AUC = %.2f", auc)),
+            size = 3, inherit.aes = F) +
+  scale_colour_manual(values = colormap_outcomes, guide = "none") +
+  xlim(0,1) + ylim(0,1) +
+  labs(x = "1 - Specificity", y = "Sensitivity") +
+  theme_bw()
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig4b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 7)
+p_4b
+dev.off()
+
+```
+
+# Figure 5
+
+## a) Taxplot
+
+```{r}
+
+df_meta_combined = df_meta_aml |> 
+  select(sample_id, seq_id, shannon = shannon_genus) |> 
+  mutate(type = 'AML') |> 
+  mutate(shannon = as.numeric(shannon)) |> 
+  mutate(type = factor(type, levels = c('AML')))
+
+df_mp_combined = df_mp_aml |>
+  left_join(
+    df_meta_aml |> 
+      select(seq_id, sample_id)) |> 
+      select(-sample_id) |> 
+      relocate(seq_id, .before = kingdom) |> 
+  rename(Kingdom = kingdom, Phylum = phylum, Class = class, Order = order, Family = family, Genus = genus) |> 
+  mutate(genLab = Genus, Genus = paste0(Phylum,"-",Order,"-", Family, "-",Genus)) 
+
+taxpalm = getRdpPal(df_mp_combined)
+
+lvls = df_meta_combined |> 
+  group_by(type, sample_id) |> 
+  arrange(shannon) |> 
+  ungroup() |> 
+  mutate(sample_id_reordered = factor(paste(sample_id, type, sep = "__"), levels = paste(sample_id, type, sep = "__"))) |>
+  select(sample_id, sample_id_reordered)
+
+p1 = df_mp_combined %>%
+  arrange(Kingdom, Phylum, Class, Order, Family, Genus, genLab) %>%
+  group_by(seq_id) %>%
+  arrange(Genus) %>%
+  ungroup() %>%
+  left_join(df_meta_combined %>% select(seq_id, sample_id, type, shannon)) %>% 
+  left_join(lvls, by = 'sample_id') |> 
+  ggplot(aes(x = sample_id_reordered, y = ra)) +
+  geom_bar(aes(fill = Genus), stat = "identity") +
+  scale_fill_manual(values = taxpalm) +
+  labs(y = "Relative Abundance", x = "") +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(),
+    legend.position = "none",
+    plot.margin = unit(c(0,0,0,0), 'cm')
+    ) +
+  facet_grid(.~type, scales = 'free_x', space = 'free_x') +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),,
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  scale_y_continuous(limits=c(0, 1.02), expand = c(0, 0))
+
+p2 = df_meta_combined |> 
+  left_join(lvls, by = 'sample_id') |> 
+  ggplot(aes(x = sample_id_reordered, y = shannon, fill = type)) +
+  geom_col(fill = '#3D3D3D') +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    strip.text.x.top = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none',
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    ) +
+  facet_grid(.~type, scales = 'free_x', space = 'free_x') +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  labs(x = "", y = "Shannon Div")
+
+```
+
+```{r}
+
+df_p_taxa = df_mp_combined |> 
+  group_by(seq_id, Family) |> 
+  summarize(ra = sum(ra), .groups = 'drop') |> 
+  pivot_wider(id_cols = seq_id, names_from = Family, values_from = ra, values_fill = 0) |> 
+  pivot_longer(!seq_id, names_to = 'taxa', values_to = 'ra')
+
+p3 = df_p_taxa |> 
+  left_join(df_meta_combined, by = 'seq_id') |> 
+  left_join(lvls, by = 'sample_id') |> 
+  filter(taxa %in% selected_fams) |> 
+  mutate(
+    taxa = factor(taxa, levels = rev(selected_fams)),
+    log_ra = if_else(ra > 0, log10(ra), NA_real_),
+    intensity = scales::rescale(log_ra, to = c(0, 1), from = c(-6, 0)),
+    fill_col = if_else(
+      ra == 0,
+      "white",
+      mapply(
+        function(t, i)
+          colorRampPalette(c("white", colormap_outcomes[[as.character(t)]]))(101)[
+            round(i * 100) + 1
+          ],
+        taxa, intensity
+      )
+    )
+  ) |> 
+  ggplot(aes(x = sample_id_reordered, y = taxa, fill = fill_col)) +
+  geom_tile() +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    strip.text.x.top = element_blank(),
+    strip.text.y.right = element_text(angle = 0),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none',
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    ) +
+  facet_grid(.~type, scales = 'free_x', space = 'free_x') +
+  scale_fill_identity() +
+  labs(x = NULL, y = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig5a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 6, width = 10)
+(p1 / p2 / p3) + plot_layout(heights = c(9,3,3,2))
+dev.off()
+
+```
+
+## b) ROC Curves
+
+```{r}
+
+d_aml = preds_ext |> filter(cohort == "AML") |>
+  filter(outcome != 'shannon') |> 
+  mutate(outcome = fct_relevel(outcome, 'shannon', 'Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae'),
+         obs_rank = rank(raw) / (n() + 1), .by = outcome)
+
+
+thr_map = c(
+  shannon = 3.0,
+  Lachnospiraceae = 0.02,
+  Oscillospiraceae = 0.02,
+  Bacteroidaceae = 0.02
+  )
+
+d_roc = d_aml |>
+  mutate(
+    thr = thr_map[as.character(outcome)],
+    pos = factor(raw < thr, levels = c(FALSE, TRUE)),
+    score = -pred
+    )
+
+lab_d = d_roc |> summarise(auc = yardstick::roc_auc_vec(pos, score, event_level = "second"),
+                            .by = outcome)
+
+p_5b = d_roc |> 
+  group_by(outcome) |>
+  yardstick::roc_curve(pos, score, event_level = "second") |>
+  ggplot(aes(1 - specificity, sensitivity, colour = outcome)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_path(linewidth = 0.8) +
+  geom_text(data = lab_d, aes(0.55, 0.12, color = outcome, label = sprintf("AUC = %.2f", auc)),
+            size = 3, inherit.aes = FALSE) +
+  scale_colour_manual(values = colormap_outcomes, guide = "none") +
+  xlim(0,1) + ylim(0,1) +
+  labs(x = "1 - Specificity", y = "Sensitivity") +
+  theme_bw()
+
+
+```
+
+```{r}
+
+pdf(here('output', paste0('fig5b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+p_5b
+dev.off()
+
+```
+
+# Figure 6 (AML Longitudinal)
+
+```{r}
+
+selected_patients = c('AML-002', 'AML-007', 'AML-013')
+
+df_meta_combined = df_meta_aml |> 
+  select(sample_id, seq_id, study_id, shannon = shannon_genus, timeline_collected) |> 
+  mutate(type = 'AML') |>        
+  mutate(shannon = as.numeric(shannon))
+
+df_mp_combined = df_mp_aml |> 
+  rename(Kingdom = kingdom, Phylum = phylum, Class = class, Order = order, Family = family, Genus = genus) |> 
+  mutate(genLab = Genus, Genus = paste0(Phylum,"-",Order,"-", Family, "-",Genus)) 
+
+taxpalm = getRdpPal(df_mp_combined)
+
+lvls = df_meta_combined |> 
+  filter(study_id %in% selected_patients) |> 
+  group_by(study_id, sample_id) |> 
+  arrange(timeline_collected) |> 
+  ungroup() |> 
+  mutate(sample_id_reordered = factor(paste(sample_id, study_id, sep = "__"), levels = paste(sample_id, study_id, sep = "__"))) |>
+  select(sample_id, sample_id_reordered, timeline_collected)
+
+p1 = df_mp_combined %>%
+  arrange(Kingdom, Phylum, Class, Order, Family, Genus, genLab) %>%
+  group_by(seq_id) %>%
+  arrange(Genus) %>%
+  ungroup() %>%
+  left_join(df_meta_combined %>% select(seq_id, sample_id, study_id, shannon)) %>% 
+  filter(study_id %in% selected_patients) |> 
+  left_join(lvls, by = 'sample_id') |> 
+  ggplot(aes(x = sample_id_reordered, y = ra)) +
+  geom_bar(aes(fill = Genus), stat = "identity") +
+  scale_fill_manual(values = taxpalm) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(),
+    legend.position = "none"
+    ) +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),,
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  scale_y_continuous(limits=c(0, 1.02)) +
+  facet_grid(.~study_id, scales = 'free_x', space = 'free_x') +
+  labs(y = "Relative Abundance", x = NULL) 
+
+```
+
+```{r}
+
+p2 = df_meta_aml |> 
+  select(study_id, sample_id) |> 
+  filter(study_id %in% selected_patients) |> 
+  left_join(lvls, by = "sample_id") |> 
+  group_by(study_id) |> 
+  arrange(timeline_collected, .by_group = T) |> 
+  mutate(
+    days_since_prev = timeline_collected - lag(timeline_collected),
+    label_text = ifelse(is.na(days_since_prev), "", as.character(days_since_prev))
+  ) |> 
+  ungroup() |> 
+  ggplot() + 
+  geom_tile(aes(sample_id_reordered, "", fill = days_since_prev)) + 
+  geom_text(aes(sample_id_reordered, "", label = label_text), color = "black", size = 3) +  
+  scale_fill_distiller(palette = "Blues", direction = 1) +
+  facet_grid(. ~ study_id, scales = "free_x", space = "free_x") + 
+  theme_bw(base_size = 11) + 
+  theme(
+    legend.position = 'none',
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(), 
+    strip.text.x.top = element_blank(), 
+    panel.grid = element_blank(), 
+    strip.text.y.right = element_text(angle = 0)
+  ) + 
+  labs(x = NULL, y = NULL, fill = NULL)
+
+```
+
+```{r}
+
+p3 = df_meta_combined |> 
+  filter(study_id %in% selected_patients) |> 
+  left_join(lvls, by = 'sample_id') |> 
+  ggplot(aes(x = sample_id_reordered, y = shannon)) +
+  geom_col(fill = 'grey80') +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    strip.text.x.top = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = 'none',
+    plot.margin = unit(c(0,0,0,0), 'cm'),
+    ) +
+  facet_grid(.~study_id, scales = 'free_x', space = 'free_x') +
+  scale_x_discrete(
+    guide = guide_axis(angle = 60),
+    labels = function(x) gsub("__.+$", "", x)
+    ) +
+  labs(x = "", y = "Shannon Div")
+
+```
+
+```{r}
+
+short_map = setNames(df_meta_qual$short_name, df_meta_qual$compound)
+
+d_met = df_X_qual_plasma_aml |>
+  select(sample_id, all_of(selected_compounds)) |>
+  mutate(across(-sample_id, \(x) as.numeric(scale(x)))) |> 
+  pivot_longer(-sample_id, names_to = "compound", values_to = "z") |>
+  left_join(df_meta_aml |> select(sample_id, study_id, day = timeline_collected), by = "sample_id") |>
+  filter(study_id %in% selected_patients) |>
+  mutate(z = pmin(pmax(z, -2.5), 2.5)) |>
+  arrange(study_id, compound, day) 
+
+p4 = d_met |> 
+  left_join(lvls, by = 'sample_id') |> 
+  mutate(compound = factor(compound, levels = rev(selected_compounds))) |> 
+  ggplot(aes(sample_id_reordered, compound, fill = z)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#b2182b", limits = c(-2.5, 2.5), name = "z-score") +
+  scale_y_discrete(labels = \(x) short_map[x]) +
+  facet_grid(. ~ study_id, scales = "free_x", space = "free_x") +
+  theme_bw(base_size = 11) +
+  theme(
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(),
+    panel.grid = element_blank(), 
+    strip.text.x.top = element_blank()
+    ) +
+  labs(x = NULL, y = NULL)
+
+```
+
+```{r}
+
+SH_CUT = 2.0
+
+d_sh = preds_ext |>
+  filter(cohort == "AML", outcome == "shannon") |>
+  left_join(df_meta_combined |> select(sample_id, study_id), by = "sample_id")
+
+sh_cut = d_sh |> 
+  filter(!study_id %in% selected_patients) |>
+  summarise(
+    prev = mean(raw < SH_CUT, na.rm = T),
+    score_cut = quantile(pred, mean(raw < SH_CUT, na.rm = T), na.rm = T)
+    )
+
+d_sh = d_sh |>
+  mutate(
+    Stool = factor(ifelse(raw  < SH_CUT, "Low", "High"), levels = c("Low", "High")),
+    Plasma = factor(ifelse(pred < sh_cut$score_cut, "Low", "High"), levels = c("Low", "High"))
+    )
+
+d_tile_sh = d_sh |>
+  filter(study_id %in% selected_patients) |>
+  left_join(lvls, by = "sample_id") |>
+  select(study_id, sample_id_reordered, shannon = raw, `Stool (Actual)` = Stool, `Plasma (Predicted)` = Plasma)
+
+p5 = ggplot() +
+  geom_tile(
+    data = d_tile_sh |> pivot_longer(c(`Stool (Actual)`, `Plasma (Predicted)`), names_to = "var", values_to = "val"),
+    aes(sample_id_reordered, var, fill = val)
+    ) +
+  scale_fill_manual(values = c(Low = "white", High = "#3D3D3D"), name = "Call") +
+  facet_grid(. ~ study_id, scales = "free_x", space = "free_x") +
+  theme_bw(base_size = 11) +
+  theme(
+    # legend.position = "none",
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(),
+    panel.grid = element_blank(), 
+    strip.text.x.top = element_blank()
+    ) +
+  labs(x = NULL, y = NULL)
+
+```
+
+```{r}
+
+RA_CUT = 0.02
+
+d_aml = preds_ext |>
+  filter(cohort == "AML", outcome != "shannon") |>
+  left_join(df_meta_combined |> select(sample_id, study_id), by = "sample_id") |>
+  mutate(outcome = fct_relevel(outcome, 'Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae'))
+
+# Score cutoff matched to 2% prevalence in 11 remaining patients
+cuts = d_aml |>
+  filter(!study_id %in% selected_patients) |>
+  summarise(
+    prev = mean(raw < RA_CUT, na.rm = TRUE),
+    score_cut = quantile(pred, mean(raw < RA_CUT, na.rm = TRUE), na.rm = TRUE),
+    .by = outcome
+    )
+
+d_aml = d_aml |>
+  left_join(cuts, by = "outcome") |>
+  mutate(
+    Stool = factor(ifelse(raw  < RA_CUT, "Depleted", "Preserved"), levels = c("Depleted", "Preserved")),
+    Plasma = factor(ifelse(pred < score_cut, "Depleted", "Preserved"), levels = c("Depleted", "Preserved"))
+    )
+
+d_tile = d_aml |>
+  filter(study_id %in% selected_patients) |>
+  left_join(lvls, by = "sample_id") |>
+  mutate(log_ra = log10(raw + min(raw[raw > 0], na.rm = TRUE) / 2), .by = outcome) |>
+  select(outcome, study_id, sample_id_reordered,
+         log_ra, `Stool (Actual)` = Stool, `Plasma (Predicted)` = Plasma)
+
+p6 = ggplot() +
+  geom_tile(
+    data = d_tile |> transmute(outcome, study_id, sample_id_reordered, var = "RA", val = log_ra),
+    aes(sample_id_reordered, var, fill = val)
+    ) +
+  scale_fill_gradient(low = "white", high = "#08306b", name = "log10 RA") +
+  new_scale_fill() +
+  geom_tile(
+    data = d_tile |> pivot_longer(c(`Stool (Actual)`, `Plasma (Predicted)`), names_to = "var", values_to = "val"),
+    aes(sample_id_reordered, var, fill = val)
+    ) +
+  scale_fill_manual(values = c(Depleted = "white", Preserved = "lightgreen"), name = "Call") +
+  scale_y_discrete(limits = c("Plasma (Predicted)", "Stool (Actual)", "RA")) +
+  facet_grid(outcome ~ study_id, scales = "free_x", space = "free_x") +
+  theme_bw(base_size = 11) +
+  theme(
+    # legend.position = 'none',
+    axis.text.x = element_blank(), 
+    axis.ticks.x = element_blank(),
+    panel.grid = element_blank(), 
+    strip.text.x.top = element_blank(),
+    strip.text.y.right = element_text(angle = 0)
+    ) +
+  labs(x = NULL, y = NULL)
+
+```
+
+```{r fig.width = 10, fig.height=7}
+
+pdf(here('output', paste0('fig6a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 8, width = 12)
+(p1 / p2 / p3 / p4 / p5 / p6) + plot_layout(heights = c(6,0.5,1.5,2.5,1,4,1))
+dev.off()
+
+```
+
+# Supplementary Figure S1
+
+## a) ML Performance
+
+```{r}
+
+df_perf_qual_fecal_micu = imap_dfr(res_qual_fecal_micu, \(r, o) r$df_pred |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(
+    outcome = str_to_title(outcome),
+    outcome = fct_relevel(outcome, c('Shannon', selected_fams))
+    )
+
+df_imp_qual_fecal_micu = imap_dfr(res_qual_fecal_micu, \(r, o) r$df_imp |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(outcome = str_to_title(outcome),
+         outcome = fct_relevel(outcome, c('Shannon', selected_fams))) |>
+  summarise(imp_mean = mean(Importance), .by = c(outcome, Variable)) |>
+  mutate(imp_scaled = imp_mean / max(imp_mean), .by = outcome) |>
+  left_join(df_meta_qual |> select(Variable = compound, short_name), by = 'Variable')
+
+
+lab = df_perf_qual_fecal_micu |> summarise(rho = cor(.pred, y, method = "spearman"), .by = outcome)
+
+p_S1a = ggplot(df_perf_qual_fecal_micu, aes(y, .pred, colour = outcome)) +
+  geom_point(alpha = 0.9, size = 2) +
+  geom_text(data = lab, aes(x = 0.03, y = Inf, label = sprintf("\u03c1 = %.2f", rho)),
+            hjust = 0, vjust = 1.6, size = 3, show.legend = FALSE) +
+  facet_wrap(~ outcome, nrow = 1) +
+  scale_colour_manual(values = colormap_outcomes, guide = "none") +
+  scale_x_continuous(limits = c(0, 1)) +
+  labs(x = "Observed rank", y = "Predicted score") +
+  theme_minimal(base_size = 12) 
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS1a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 15)
+p_S1a
+dev.off()
+
+```
+
+## b) Feature Importance
+
+```{r}
+
+selected_features = imap_dfr(res_qual_fecal_micu, \(r, o) r$df_imp |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(outcome = str_to_title(outcome),
+         outcome = fct_relevel(outcome, c('Shannon', selected_fams))) |>
+  summarise(imp_mean = mean(Importance), .by = c(outcome, Variable)) |>
+  mutate(imp_scaled = imp_mean / max(imp_mean), .by = outcome) |>
+  left_join(df_meta_qual |> select(Variable = compound, short_name, category = heatmap_category_minimal),
+            by = 'Variable') |> 
+  ungroup() |> 
+  group_by(outcome) |> 
+  slice_max(imp_scaled, n = 15, with_ties = F) |> 
+  distinct(Variable) |> 
+  pull(Variable)
+
+
+imp_df = imap_dfr(res_qual_fecal_micu, \(r, o) r$df_imp |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(outcome = str_to_title(outcome),
+         outcome = fct_relevel(outcome, c('Shannon', selected_fams))) |>
+  summarise(imp_mean = mean(Importance), .by = c(outcome, Variable)) |>
+  mutate(imp_scaled = imp_mean / max(imp_mean), .by = outcome) |>
+  left_join(df_meta_qual |> select(Variable = compound, short_name, category = heatmap_category_minimal),
+            by = 'Variable') |> 
+  ungroup() |> 
+  filter(Variable %in% selected_features)
+
+
+mat = imp_df |>
+  pivot_wider(id_cols = outcome, names_from = short_name, values_from = imp_scaled,
+              values_fill = 0) |>
+  column_to_rownames('outcome') |> as.matrix()
+mat = mat[c('Shannon', selected_fams), , drop = F]
+mat = mat[, order(mat['Shannon', ], decreasing = T)]
+
+rho_df = df_perf_qual_fecal_micu |> summarise(r = cor(.pred, y, method = "spearman"), .by = outcome)
+rho = setNames(rho_df$r, as.character(rho_df$outcome))[rownames(mat)]
+stopifnot(!anyNA(rho))
+
+cls_df = imp_df |> distinct(short_name, category)
+cls = setNames(cls_df$category, cls_df$short_name)[colnames(mat)]
+
+p_S1b = Heatmap(
+  mat,
+  name = "Scaled importance",
+  col = colorRamp2(c(0, 1), c("white", "darkred")),
+  cluster_rows = FALSE, cluster_columns = F,
+  row_names_side = "left", row_names_gp = gpar(fontsize = 9),
+  column_names_rot = 60, column_names_gp = gpar(fontsize = 7),
+  top_annotation = HeatmapAnnotation(
+    Class = cls,
+    col = list(Class = colormap_met_cat_supp),
+    annotation_name_gp = gpar(fontsize = 8),
+    annotation_name_side = "left"),
+  right_annotation = rowAnnotation(
+    `Spearman ρ` = anno_barplot(
+      rho, ylim = c(0, max(rho) * 1.15),
+      gp = gpar(fill = unname(colormap_outcomes[rownames(mat)]), col = NA),
+      width = unit(2.5, "cm"),
+      axis_param = list(at = c(0, 0.25, 0.5, 0.75), labels_rot = 0,
+                        gp = gpar(fontsize = 7))),
+    annotation_name_gp = gpar(fontsize = 8),
+    annotation_name_rot = 0),
+  border = T
+  )
+
+```
+
+```{r fig.height=4, fig.width=10}
+
+pdf(here('output', paste0('figS1b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 15)
+p_S1b
+dev.off()
+
+```
+
+# Supplementary Figure S2
+
+## a) Top Features Lineplot
+
+```{r}
+
+freq_out = res_u_plasma_micu_stab |>
+  dplyr::summarise(p = dplyr::n_distinct(iter) / 100, .by = c(Variable, outcome))
+
+ann = df_cluster_rep |>
+  mutate(Variable = paste0("C", cluster_id)) |>
+  select(Variable, compound)
+
+short_lab = function(x) {
+  x = sub("^DFIMM_", "", x)
+  ifelse(grepl("^\\[M:", x),
+         sub(".*m/z: *([0-9.]+).*", "Unknown m/z \\1", x),
+         sub(" \\(known isomers.*", "", x))
+}
+
+p_all = freq_out |>
+  summarise(p = max(p), .by = Variable) |>
+  bind_rows(tibble(
+    Variable = setdiff(names(df_X_u_plasma_micu)[-1], unique(freq_out$Variable)),
+    p = 0)) |>
+  arrange(desc(p)) |>
+  mutate(rank = row_number())
+
+lab = p_all |>
+  filter(p >= 0.5) |>
+  left_join(ann, by = "Variable") |>
+  mutate(label = short_lab(compound))
+
+p_S2a = ggplot(p_all, aes(rank, p)) +
+  geom_step(colour = "grey75", linewidth = 0.4) +
+  geom_point(data = lab, colour = "#D55E00", size = 1.6) +
+  ggrepel::geom_text_repel(data = lab, aes(label = label), size = 2.5,
+                           nudge_x = 0.35, direction = "y", hjust = 0,
+                           segment.colour = "grey60", segment.size = 0.25,
+                           min.segment.length = 0, max.overlaps = Inf) +
+  scale_x_log10(breaks = c(1, 10, 100, 1000, 10000),
+                labels = scales::comma, expand = expansion(mult = c(0.02, 0.45))) +
+  scale_y_continuous(limits = c(0, 0.85), breaks = seq(0, 0.8, 0.2)) +
+  annotation_logticks(sides = "b", size = 0.2) +
+  labs(x = "Feature rank (of 21,245)",
+       y = "Selection frequency\n(max across outcomes)") +
+  theme_classic(base_size = 8) +
+  theme(panel.grid = element_blank())
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS2a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+p_S2a
+dev.off()
+
+```
+
+## b) Top Features Heatmap
+
+```{r}
+
+ord = lab$Variable
+
+d_mat = freq_out |>
+  filter(Variable %in% ord) |>
+  complete(Variable, outcome, fill = list(p = 0)) |>
+  mutate(Variable = factor(Variable, levels = rev(ord)))
+
+p_S2b = ggplot(d_mat, aes(outcome, Variable, fill = p)) +
+  geom_tile(colour = "white", linewidth = 0.9) +
+  geom_text(aes(label = ifelse(p >= 0.1, sprintf("%.2f", p), ""),
+                colour = p > 0.45), size = 2.2, show.legend = FALSE) +
+  scale_colour_manual(values = c("grey25", "white")) +
+  scale_fill_gradient(low = "#EFF3FB", high = "#08519C", limits = c(0, 0.8),
+                      name = "Selection\nfrequency") +
+  scale_y_discrete(labels = setNames(lab$label, lab$Variable)) +
+  scale_x_discrete(position = "top") +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 8) +
+  theme(panel.grid = element_blank(),
+        axis.text.x = element_text(angle = 30, hjust = 0),
+        legend.key.width = unit(3, "mm"))
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS2b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+p_S2b
+dev.off()
+
+```
+
+# Supplementary Figure S3
+
+## a) Perm Importance Heatmap
+
+```{r}
+
+selected_features = imap_dfr(res_qual_plasma_micu, \(r, o) r$df_imp |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(outcome = str_to_title(outcome),
+         outcome = fct_relevel(outcome, c('Shannon', selected_fams))) |>
+  summarise(imp_mean = mean(Importance), .by = c(outcome, Variable)) |>
+  mutate(imp_scaled = imp_mean / max(imp_mean), .by = outcome) |>
+  group_by(outcome) |> 
+  slice_max(imp_scaled, n = 15, with_ties = F) |> 
+  ungroup() |> 
+  distinct(Variable) |> 
+  pull(Variable)
+
+
+df_imp_qual_plasma_micu = imap_dfr(res_qual_plasma_micu, \(r, o) r$df_imp |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(outcome = str_to_title(outcome),
+         outcome = fct_relevel(outcome, c('Shannon', selected_fams))) |>
+  summarise(imp_mean = mean(Importance), .by = c(outcome, Variable)) |>
+  mutate(imp_scaled = imp_mean / max(imp_mean), .by = outcome) |>
+  left_join(df_meta_qual |> select(Variable = compound, short_name), by = 'Variable')
+
+
+mat = df_imp_qual_plasma_micu |>
+  filter(Variable %in% selected_features) |> 
+  pivot_wider(id_cols = outcome, names_from = short_name, values_from = imp_scaled, values_fill = 0) |>
+  column_to_rownames('outcome') |> 
+  as.matrix()
+
+mat = mat[c('Shannon', selected_fams), , drop = F]
+mat = mat[, order(mat['Shannon', ], decreasing = T), drop = F]
+
+
+rho_df = df_perf_qual_plasma_micu |> summarise(r = cor(.pred, y, method = "spearman"), .by = outcome)
+rho = setNames(rho_df$r, as.character(rho_df$outcome))[rownames(mat)]
+stopifnot(!anyNA(rho))
+
+
+p_S3a = Heatmap(
+  mat,
+  name = "Scaled importance",
+  col = colorRamp2(c(0, 1), c("white", "darkred")),
+  cluster_rows = FALSE, cluster_columns = F,
+  row_names_side = "left", row_names_gp = gpar(fontsize = 9),
+  column_names_rot = 60, column_names_gp = gpar(fontsize = 7),
+  right_annotation = rowAnnotation(
+    `Spearman ρ` = anno_barplot(
+      rho, ylim = c(0, max(rho) * 1.15),
+      gp = gpar(fill = unname(colormap_outcomes[rownames(mat)]), col = NA),
+      width = unit(2.5, "cm"),
+      axis_param = list(at = c(0, 0.25, 0.5, 0.75), labels_rot = 0,
+                        gp = gpar(fontsize = 7))),
+    annotation_name_gp = gpar(fontsize = 8),
+    annotation_name_rot = 0),
+  border = T
+  )
+```
+
+```{r}
+
+pdf(here('output', paste0('figS3a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 15)
+p_S3a
+dev.off()
+
+```
+
+## b) 5-metabolite Panel RF Predictions
+
+```{r}
+
+df_perf_qual_plasma_micu = imap_dfr(res_lean_qual_plasma_micu, \(r, o) r$df_pred |> mutate(outcome = o)) |>
+  filter(outcome %in% c('shannon', selected_fams)) |>
+  mutate(
+    outcome = str_to_title(outcome),
+    outcome = fct_relevel(outcome, c('Shannon', selected_fams))
+    )
+
+lab = df_perf_qual_plasma_micu |> summarise(rho = cor(.pred, y, method = "spearman"), .by = outcome)
+
+p_S3b = ggplot(df_perf_qual_plasma_micu, aes(y, .pred, colour = outcome)) +
+  geom_point(alpha = 0.9, size = 2) +
+  geom_text(data = lab, aes(x = 0.03, y = Inf, label = sprintf("\u03c1 = %.2f", rho)),
+            hjust = 0, vjust = 1.6, size = 3, show.legend = FALSE) +
+  facet_wrap(~ outcome, nrow = 1) +
+  scale_colour_manual(values = colormap_outcomes, guide = "none") +
+  scale_x_continuous(limits = c(0, 1)) +
+  labs(x = "Observed rank", y = "Predicted score") +
+  theme_minimal(base_size = 12) 
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS3b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 15)
+p_S3b
+dev.off()
+
+```
+
+## c) Fecal vs. Plasma Importance
+
+```{r}
+
+d = df_imp_qual_fecal_micu |>
+  select(outcome, compound = Variable, fecal = imp_scaled) |>
+  full_join(
+    df_imp_qual_plasma_micu |> 
+      select(outcome, compound = Variable, plasma = imp_scaled), 
+    by = c("compound", "outcome")
+    ) |>
+  mutate(across(c(fecal, plasma), \(x) pmax(replace_na(x, 0), 0))) |>
+  left_join(df_meta_qual |> select(compound, short_name, core_class), by = "compound") |>
+  mutate(diverge = abs(fecal - plasma)) |> 
+  left_join(
+    as.data.frame(cor(
+      df_X_qual_plasma_micu |> column_to_rownames('sample_id') |> as.matrix(), 
+      df_X_qual_fecal_micu |> column_to_rownames('sample_id') |> as.matrix(),
+      method = "spearman", use = "pairwise.complete.obs"
+      ), check.names = F) |> 
+      rownames_to_column('feature1') |> 
+      pivot_longer(!feature1, names_to = 'feature2', values_to = 'cor_s') |> 
+      filter(feature1 == feature2) |> 
+      select(compound = feature1, cor_s),
+    by = 'compound'
+      )
+d_paired = d |> filter(!is.na(cor_s))
+
+p_S3c = d_paired |>
+  ggplot(aes(fecal, plasma, colour = core_class)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_point(aes(size = pmax(cor_s, 0)), alpha = 0.8) +
+  ggrepel::geom_text_repel(
+    data = filter(d_paired, diverge > 0.3 | pmax(fecal, plasma) > 0.4 |
+                     compound %in% selected_compounds),
+    aes(label = short_name), size = 3, max.overlaps = 15, show.legend = FALSE) +
+  scale_colour_manual(values = colormap_met_cat) +
+  scale_size_continuous(range = c(1, 4), name = "Plasma-stool rho") +
+  facet_wrap(~ outcome, nrow = 1) +
+  coord_cartesian(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Fecal importance (scaled)", y = "Plasma importance (scaled)",
+       colour = NULL) +
+  theme_bw()
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS3c_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 15)
+p_S3c
+dev.off()
+
+```
+
+```{r}
+
+fec = c("lithocholic acid", "isolithocholic acid", "alloisolithocholic acid", "3-oxolithocholic acid", "queuine")
+
+bind_rows(
+  as.data.frame(mat_qual_plasma_micu[, intersect(fec, colnames(mat_qual_plasma_micu))]) |>
+    summarise(across(everything(), list(
+      pct_floor = ~mean(.x <= min(.x[.x > 0])),
+      iqr_log   = ~IQR(log10(.x + min(.x[.x > 0])/2))))) |> mutate(matrix = "plasma"),
+  
+  as.data.frame(mat_qual_fecal_micu[, intersect(fec, colnames(mat_qual_fecal_micu))]) |>
+    summarise(across(everything(), list(
+      pct_floor = ~mean(.x <= min(.x[.x > 0])),
+      iqr_log   = ~IQR(log10(.x + min(.x[.x > 0])/2))))) |> mutate(matrix = "stool")
+  )
+
+```
+
+# Supplementary Figure S4 (APS Validation)
+
+## a) AUC Threshold Sweep
+
+```{r}
+
+sweep_aps = auc_sweep_abs_ext(preds_ext, "APS") |>
+  mutate(usable = pct_absent >= 0.2 & pct_absent <= 0.8) |>
+  filter(!(outcome %in% c("shannon", "Clostridiaceae", "Enterococcaceae", "Enterobacteriaceae")))
+
+p_S4c = plot_auc_sweep(sweep_aps, title = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS4c_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+p_S4c
+dev.off()
+
+```
+
+# Supplementary Figure S5 (AML Validation)
+
+## a) Predictive Performance
+
+```{r}
+
+sel = c('AML-007', 'AML-010', 'AML-013')
+
+d_base = preds_ext |>
+  filter(cohort == "AML") |>
+  left_join(df_meta_aml |> select(sample_id, study_id), by = 'sample_id') |>
+  mutate(outcome = fct_relevel(outcome, 'shannon', 'Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae'))
+
+
+d_base |> mutate(study_id = "Overall") |> 
+    summarise(n = n(), rho = cor(pred, raw, method = "spearman"), .by = c(outcome, study_id))
+
+
+d_aml = bind_rows(d_base |> mutate(study_id = "Overall"), d_base |> filter(!is.na(study_id))) |>
+  summarise(n = n(), rho = cor(pred, raw, method = "spearman"), .by = c(outcome, study_id)) |>
+  mutate(study_id = factor(study_id, levels = c("Overall", sel))) |> 
+  filter(!is.na(study_id))
+
+d_null = d_aml |>
+  summarise(n = first(n), .by = study_id) |>
+  mutate(se = 1 / sqrt(n - 3), x = as.integer(study_id))
+
+pS5_a = ggplot(d_aml, aes(study_id, rho, colour = outcome)) +
+  geom_rect(data = d_null, inherit.aes = FALSE,
+            aes(xmin = x - 0.45, xmax = x + 0.45,
+                ymin = -1.96 * se, ymax = 1.96 * se),
+            fill = "grey85", alpha = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.3, colour = "grey50") +
+  geom_point(position = position_dodge(width = 0.4), size = 3) +
+  scale_colour_manual(values = colormap_outcomes, guide = "none") +
+  scale_x_discrete(guide = guide_axis(angle = 60)) +
+  theme_bw(base_size = 12) +
+  labs(x = NULL, y = "Spearman \u03c1") +
+  ylim(-.7,1)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS5a_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 6)
+pS5_a
+dev.off()
+
+```
+
+## b) AUC Threshold Sweep
+
+```{r}
+
+sweep_aps = auc_sweep_abs_ext(preds_ext, "AML") |>
+  mutate(usable = pct_absent >= 0.2 & pct_absent <= 0.8) |>
+  filter(!(outcome %in% c("shannon", "Clostridiaceae",
+                          "Enterococcaceae", "Enterobacteriaceae")))
+
+p_S5b = plot_auc_sweep(sweep_aps, title = NULL)
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS5b_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 7)
+p_S5b[[1]]
+dev.off()
+
+```
+
+## c) ROC Curves
+
+```{r}
+
+sel = c('AML-007', 'AML-010', 'AML-013')
+
+d_roc_pt = preds_ext |> filter(cohort == "AML", outcome != "shannon") |>
+  left_join(df_meta_aml |> select(sample_id, study_id), by = "sample_id") |>
+  filter(study_id %in% sel) |>
+  mutate(outcome = fct_relevel(outcome, 'Lachnospiraceae', 'Oscillospiraceae', 'Bacteroidaceae'),
+         thr   = thr_map[as.character(outcome)],
+         pos   = factor(raw < thr, levels = c(FALSE, TRUE)),
+         score = -pred)
+
+bal = d_roc_pt |>
+  summarise(n = n(), n_pos = sum(pos == "TRUE"), .by = c(study_id, outcome)) |>
+  mutate(ok = n_pos > 0 & n_pos < n)
+
+d_ok = d_roc_pt |> semi_join(filter(bal, ok), by = c("study_id", "outcome"))
+
+lab = d_ok |>
+  summarise(auc = yardstick::roc_auc_vec(pos, score, event_level = "second"),
+            n = n(), n_pos = sum(pos == "TRUE"), .by = c(study_id, outcome)) |>
+  arrange(study_id, outcome) |>
+  mutate(y = seq(0.06, by = 0.09, length.out = n()), .by = study_id)
+
+p_S5c = d_ok |>
+  group_by(study_id, outcome) |>
+  yardstick::roc_curve(pos, score, event_level = "second") |>
+  ggplot(aes(1 - specificity, sensitivity, colour = outcome)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_path(linewidth = 0.8) +
+  geom_text(data = lab, aes(0.42, y, colour = outcome,
+                            label = sprintf("AUC = %.2f (%d/%d)", auc, n_pos, n)),
+            size = 2.7, hjust = 0, inherit.aes = FALSE, show.legend = FALSE) +
+  facet_wrap(~ study_id, nrow = 1) +
+  scale_colour_manual(values = colormap_outcomes, name = NULL) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "1 - Specificity", y = "Sensitivity") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "top")
+
+```
+
+```{r}
+
+pdf(here('output', paste0('figS5c_', format(Sys.Date(), "%Y%m%d"), '.pdf')), height = 4, width = 12)
+p_S5c
+dev.off()
+
+```
