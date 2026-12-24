@@ -13,8 +13,11 @@ Processed data files used in the analysis are included in the `data/` folder.<br
 [![DOI](https://zenodo.org/badge/1151566234.svg)](https://doi.org/10.5281/zenodo.18716430)
 
 ## Usage 
-Open `blood-metabolite-microbiome.Rproj` in RStudio. 
-Scripts in `R_scripts/` are numbered in order of execution. 
+> Make sure you have compatible versions of R and RStudio installed.
+> Download the files in this repo to a local drive in your computer.
+> Download the collated_data_20261214.RData file from Zenodo link which contains all the collated data formatted for R.
+> Open `blood-metabolite-microbiome.Rproj` in RStudio. 
+> In RStudio interface, open the markdown file in analysis folder (manuscript_20261223.qmd).
 
 ## Requirements  
 Analysis was performed using R 4.5.1, RStudio 2026.01.0+392 (2026.01.0+392), on Mac OS Tahoe 26.2.
